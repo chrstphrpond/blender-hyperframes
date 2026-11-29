@@ -41,10 +41,13 @@ def setup(width=1920, height=1080, fps=30, seconds=5.0, engine="eevee"):
     r.fps, r.fps_base = fps, 1.0
     scene.frame_start, scene.frame_end = 1, max(1, round(seconds * fps))
     available = [i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
-    if engine == "cycles":
-        r.engine = "CYCLES"
-    else:
-        r.engine = next(e for e in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT") if e in available)
+    if width < 16 or height < 16 or fps < 1 or seconds <= 0:
+        raise ValueError(f"setup: bad size, fps or length ({width}x{height}, {fps} fps, {seconds} s)")
+    wanted = ["CYCLES"] if engine == "cycles" else ["BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"]
+    match = [e for e in wanted if e in available]
+    if not match:
+        raise RuntimeError(f"setup: render engine {engine} is not in this Blender ({available})")
+    r.engine = match[0]
     return scene
 
 
@@ -66,6 +69,8 @@ def camera(location=(7, -7, 4), target=(0, 0, 1), lens=50, name="Camera"):
 
 def hdri_world(path, strength=1.0, rotation_deg=0.0):
     """Light the scene with an HDRI, e.g. one fetched by `bh.py polyhaven get`."""
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"hdri_world: no HDRI at {path}; fetch one with `bh.py polyhaven get <id>`")
     world = bpy.context.scene.world or bpy.data.worlds.new("World")
     bpy.context.scene.world = world
     world.use_nodes = True
@@ -108,7 +113,12 @@ def area_light(location, target=(0, 0, 1), power=500, size=2.0, name="Area"):
 def material(name, color=(0.8, 0.8, 0.8, 1), metallic=0.0, roughness=0.5, transmission=0.0, emission=None):
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     mat.use_nodes = True
-    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:  # a material of that name exists with another node setup: rebuild it as Principled
+        mat.node_tree.nodes.clear()
+        bsdf = mat.node_tree.nodes.new("ShaderNodeBsdfPrincipled")
+        out = mat.node_tree.nodes.new("ShaderNodeOutputMaterial")
+        mat.node_tree.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     bsdf.inputs["Base Color"].default_value = color
     bsdf.inputs["Metallic"].default_value = metallic
     bsdf.inputs["Roughness"].default_value = roughness
@@ -124,6 +134,8 @@ def material(name, color=(0.8, 0.8, 0.8, 1), metallic=0.0, roughness=0.5, transm
 def import_asset(path, collection_name=None):
     """Import .gltf/.glb/.fbx/.obj, or append every object from a .blend. Returns the new objects."""
     path = Path(path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"import_asset: no file at {path}")
     before = set(bpy.data.objects)
     ext = path.suffix.lower()
     if ext in (".gltf", ".glb"):

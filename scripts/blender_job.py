@@ -33,7 +33,80 @@ def parse_frames(text, scene):
     if not text:
         return scene.frame_start, scene.frame_end
     a, _, b = text.partition("-")
-    return int(a), int(b or a)
+    try:
+        start, end = int(a), int(b or a)
+    except ValueError:
+        raise SystemExit(f"--frames expects START-END such as 1-120, got {text}")
+    if end < start:
+        raise SystemExit(f"--frames: the end ({end}) is before the start ({start})")
+    return start, end
+
+
+def parse_size(text):
+    w, _, h = text.lower().partition("x")
+    try:
+        w, h = int(w), int(h)
+    except ValueError:
+        raise SystemExit(f"--res expects WIDTHxHEIGHT such as 1920x1080, got {text}")
+    if not (16 <= w <= 16384 and 16 <= h <= 16384):
+        raise SystemExit(f"--res is out of range (16 to 16384 per side), got {text}")
+    return w, h
+
+
+def problems(scene):
+    """Things that make a render fail or come out wrong, found before any time is spent rendering."""
+    found = []
+    if not scene.camera:
+        found.append("no active camera: nothing can be rendered")
+    if scene.frame_end < scene.frame_start:
+        found.append("the frame range ends before it starts")
+    lights = [o for o in scene.objects if o.type == "LIGHT" and not o.hide_render]
+    lit_world = world_gives_light(scene.world)
+    emitters = any(n.type == "EMISSION" or (n.type == "BSDF_PRINCIPLED" and n.inputs.get("Emission Strength")
+                                             and n.inputs["Emission Strength"].default_value > 0
+                                             and tuple(n.inputs["Emission Color"].default_value)[:3] != (0, 0, 0))
+                   for m in bpy.data.materials if m.use_nodes and m.node_tree for n in m.node_tree.nodes)
+    if not lights and not lit_world and not emitters:
+        found.append("no lights, HDRI or glowing materials: the render will be black")
+    missing = [i.name for i in bpy.data.images if i.source == "FILE" and i.filepath
+               and not i.packed_file and not Path(bpy.path.abspath(i.filepath)).exists()]
+    if missing:
+        found.append("image files not found (pink or black surfaces): " + ", ".join(missing[:8]))
+    shown = {"MESH", "CURVE", "CURVES", "SURFACE", "FONT", "META", "VOLUME", "POINTCLOUD", "GREASEPENCIL", "GPENCIL"}
+    if not any((o.type in shown or (o.type == "EMPTY" and o.instance_collection)) and not o.hide_render
+               for o in scene.objects):
+        found.append("nothing visible to render")
+    return found
+
+
+def world_gives_light(world):
+    """True unless the world is plainly black: an HDRI, a sky, or a background with colour and strength."""
+    if not world:
+        return False
+    tree = world.node_tree if getattr(world, "use_nodes", True) else None
+    if not tree:
+        return max(tuple(world.color)[:3]) > 0
+    for n in tree.nodes:
+        if n.type in {"TEX_ENVIRONMENT", "TEX_SKY"}:
+            return True
+        if n.type == "BACKGROUND":
+            color, strength = n.inputs["Color"], n.inputs["Strength"]
+            if (strength.is_linked or strength.default_value > 0) and \
+                    (color.is_linked or max(tuple(color.default_value)[:3]) > 0.001):
+                return True
+    return False
+
+
+def write_manifest(out, data):
+    (out / "bh_render.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def read_manifest(out):
+    try:
+        data = json.loads((out / "bh_render.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def stats(_args):
@@ -55,6 +128,7 @@ def stats(_args):
     out = {
         "blender": bpy.app.version_string,
         "file": bpy.data.filepath or None,
+        "problems": problems(scene),
         "engine": r.engine,
         "resolution": [r.resolution_x, r.resolution_y, r.resolution_percentage],
         "fps": r.fps / r.fps_base,
@@ -76,8 +150,7 @@ def render(a):
         raise SystemExit("scene has no active camera")
     r.engine = engine_id(a.engine)
     if a.res:
-        w, _, h = a.res.lower().partition("x")
-        r.resolution_x, r.resolution_y = int(w), int(h)
+        r.resolution_x, r.resolution_y = parse_size(a.res)
     r.resolution_percentage = a.percent or (50 if a.preview else 100)
     samples = a.samples or (16 if a.preview else None)
     if samples:
@@ -101,18 +174,42 @@ def render(a):
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    # bh_render.json says what this folder is meant to hold, so `bh.py encode` and `sheet` can tell a finished
+    # render from one that stopped early, and skip frames left by an older, longer render.
+    size = [r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100]
+    note = {"fps": r.fps / r.fps_base, "size": size, "transparent": a.transparent, "engine": r.engine,
+            "complete": False}
     if a.stills:
-        frames = [int(f) for f in a.stills.split(",") if f.strip()]
+        try:
+            frames = [int(f) for f in a.stills.split(",") if f.strip()]
+        except ValueError:
+            raise SystemExit(f"--stills expects frame numbers such as 1,60,120, got {a.stills}")
+        if not frames:
+            raise SystemExit("--stills needs at least one frame number")
+        write_manifest(out, dict(note, stills=frames))
         for f in frames:
             scene.frame_set(f)
             r.filepath = str(out / f"frame_{f:04d}")
             bpy.ops.render.render(write_still=True)
+        write_manifest(out, dict(note, stills=frames, complete=True))
     else:
         start, end = parse_frames(a.frames, scene)
+        # A --frames run that continues an unfinished render of the same shot keeps the whole range on record.
+        old = read_manifest(out)
+        span = [start, end]
+        try:
+            same = (not old.get("stills") and [old["size"], old["transparent"]] == [size, a.transparent]
+                    and abs(old["fps"] - note["fps"]) < 0.001)
+            if a.frames and same and start <= old["frames"][1] + 1 and end >= old["frames"][0] - 1:
+                span = [min(start, old["frames"][0]), max(end, old["frames"][1])]
+        except (KeyError, IndexError, TypeError):
+            pass
+        write_manifest(out, dict(note, frames=span))
         scene.frame_start, scene.frame_end = start, end
         r.filepath = str(out / "frame_####")
         bpy.ops.render.render(animation=True)
         frames = list(range(start, end + 1))
+        write_manifest(out, dict(note, frames=span, complete=True))
     print("BH_JSON " + json.dumps({
         "out": str(out), "frames": frames if a.stills else [frames[0], frames[-1]], "engine": r.engine,
         "size": [r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100],

@@ -1,8 +1,8 @@
 """Low-poly skit: a block buddy and a faceted dev, tiny, standing on a giant laptop at night.
 
-    python <skill>/scripts/bh.py build scene/skit_scene.py -- --out scene/skit.blend --timing video/assets/voice/timing.json
+    python <skill>/scripts/bh.py build scene/skit_scene.py -- --out scene/skit.blend --timing skit/timing.json
 
-The look follows the "Claude, ..." comedy skits on TikTok (see references/style-lowpoly-skit.md): flat-shaded
+The look follows the "Claude, ..." comedy skits on TikTok: flat-shaded
 characters, a dark keyboard deck, a glowing screen and a night window full of city lights, warm key light
 against cool blue, shallow depth of field and bloom. With --timing (from `bh.py voices`) every spoken line
 makes its speaker talk and cuts to that speaker's camera; without it a short demo timeline is used.
@@ -310,11 +310,13 @@ def build(a):
     reset()
     seed(7)
     rnd = random.Random(7)
+    if a.timing and not Path(a.timing).is_file():
+        raise SystemExit(f"--timing: no file at {a.timing}; make it with `bh.py voices`")
     timing = json.loads(Path(a.timing).read_text(encoding="utf-8")) if a.timing else None
     lines = [(ln["speaker"], ln["start"], ln["end"]) for ln in timing["lines"]] if timing else DEMO
     seconds = timing["duration"] if timing else DEMO[-1][2] + 0.8
     w, h = PARAMS["size"]
-    fps = PARAMS["fps"]
+    fps = int(timing.get("fps", PARAMS["fps"])) if timing else PARAMS["fps"]
     scene = setup(*((h, w) if a.horizontal else (w, h)), fps=fps, seconds=seconds)
     scene.eevee.taa_render_samples = a.samples
     scene.render.use_motion_blur = True
