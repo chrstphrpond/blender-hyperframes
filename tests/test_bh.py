@@ -12,7 +12,9 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-SPEC = importlib.util.spec_from_file_location("bh", Path(__file__).resolve().parent.parent / "skill/scripts/bh.py")
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = next(p for p in (ROOT / "scripts/bh.py", ROOT / "skill/scripts/bh.py") if p.is_file())
+SPEC = importlib.util.spec_from_file_location("bh", SCRIPT)
 bh = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bh)
 
